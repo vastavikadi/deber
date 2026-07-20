@@ -1,0 +1,2 @@
+## Deber
+- Deber is a distributed search engine written in go and works in its own designated terminal. It is designed to be fast, efficient, and scalable, allowing users to search through large datasets with ease. Deber utilizes a distributed architecture to handle multiple queries simultaneously, making it suitable for high-traffic environments.
