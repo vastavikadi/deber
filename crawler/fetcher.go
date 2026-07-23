@@ -55,14 +55,14 @@ func (f *Fetcher) getLimiter(domain string) *rate.Limiter {
 }
 
 // Fetch downloads a URL with rate limiting and returns the result.
-func (f *Fetcher) Fetch(url string, domain string) (*FetchResult, error) {
+func (f *Fetcher) Fetch(ctx context.Context, url string, domain string) (*FetchResult, error) {
 	// Wait for rate limiter
 	limiter := f.getLimiter(domain)
-	if err := limiter.Wait(context.Background()); err != nil {
+	if err := limiter.Wait(ctx); err != nil {
 		return nil, fmt.Errorf("rate limiter wait: %w", err)
 	}
 
-	req, err := http.NewRequest("GET", url, nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("create request for %s: %w", url, err)
 	}

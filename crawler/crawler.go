@@ -29,8 +29,10 @@ func Crawl(ctx context.Context, cfg CrawlConfig) (<-chan PageResult, error) {
 	results := make(chan PageResult, cfg.MaxWorkers*2)
 	var pageCount atomic.Int64
 	var wg sync.WaitGroup
+	var activeTasks sync.WaitGroup
 
 	// Seed the frontier
+	activeTasks.Add(1)
 	frontier.Push(CrawlTask{
 		URL:   cfg.SeedURL,
 		Depth: 0,
@@ -41,15 +43,20 @@ func Crawl(ctx context.Context, cfg CrawlConfig) (<-chan PageResult, error) {
 		wg.Add(1)
 		go func(workerID int) {
 			defer wg.Done()
-			worker(ctx, workerID, cfg, seedDomain, frontier, fetcher, robots, results, &pageCount)
+			worker(ctx, workerID, cfg, seedDomain, frontier, fetcher, robots, results, &pageCount, &activeTasks)
 		}(i)
 	}
+
+	// Close frontier when all tasks are complete
+	go func() {
+		activeTasks.Wait()
+		frontier.Close()
+	}()
 
 	// Close results channel when all workers are done
 	go func() {
 		wg.Wait()
 		close(results)
-		frontier.Close()
 		log.Printf("[crawler] Crawl complete — %d pages processed", pageCount.Load())
 	}()
 
@@ -67,6 +74,7 @@ func worker(
 	robots *RobotsChecker,
 	results chan<- PageResult,
 	pageCount *atomic.Int64,
+	activeTasks *sync.WaitGroup,
 ) {
 	for {
 		// Check context cancellation
@@ -87,107 +95,114 @@ func worker(
 			return // Frontier is closed
 		}
 
-		// Parse the URL for domain checking
-		parsed, err := url.Parse(task.URL)
-		if err != nil {
-			log.Printf("[worker-%d] Skip invalid URL: %s", id, task.URL)
-			continue
-		}
+		// Wrap processing in a closure to ensure Done() is called for the task
+		func() {
+			defer activeTasks.Done()
 
-		// Domain filter
-		if cfg.SameDomain && !cfg.CrossDomain {
-			if parsed.Host != seedDomain {
-				continue
-			}
-		}
-
-		// Depth check
-		if task.Depth > cfg.MaxDepth {
-			continue
-		}
-
-		// robots.txt check
-		if !robots.IsAllowed(parsed.Host, parsed.Path) {
-			log.Printf("[worker-%d] Blocked by robots.txt: %s", id, task.URL)
-			continue
-		}
-
-		// Fetch the page
-		fetchResult, err := fetcher.Fetch(task.URL, parsed.Host)
-		if err != nil {
-			log.Printf("[worker-%d] Fetch error %s: %v", id, task.URL, err)
-			continue
-		}
-
-		// Only process HTML responses
-		if fetchResult.StatusCode < 200 || fetchResult.StatusCode >= 300 {
-			log.Printf("[worker-%d] Non-2xx status %d for %s", id, fetchResult.StatusCode, task.URL)
-			continue
-		}
-		if !IsHTML(fetchResult.ContentType) {
-			continue
-		}
-
-		// Parse the HTML
-		pageResult, err := Parse(task.URL, fetchResult.Body)
-		if err != nil {
-			log.Printf("[worker-%d] Parse error %s: %v", id, task.URL, err)
-			continue
-		}
-
-		pageResult.FetchedAt = fetchResult.FetchedAt
-		pageResult.StatusCode = fetchResult.StatusCode
-
-		// Increment counter and check limit
-		newCount := pageCount.Add(1)
-		if newCount > int64(cfg.MaxPages) {
-			return
-		}
-
-		log.Printf("[worker-%d] Crawled (%d/%d): %s — %q",
-			id, newCount, cfg.MaxPages, task.URL, pageResult.Title)
-
-		// Send result
-		select {
-		case results <- *pageResult:
-		case <-ctx.Done():
-			return
-		}
-
-		// Enqueue discovered links
-		for _, link := range pageResult.Links {
-			if pageCount.Load() >= int64(cfg.MaxPages) {
-				break
-			}
-
-			// Domain filter for discovered links
-			linkParsed, err := url.Parse(link)
+			// Parse the URL for domain checking
+			parsed, err := url.Parse(task.URL)
 			if err != nil {
-				continue
+				log.Printf("[worker-%d] Skip invalid URL: %s", id, task.URL)
+				return
 			}
 
+			// Domain filter
 			if cfg.SameDomain && !cfg.CrossDomain {
-				if linkParsed.Host != seedDomain {
-					continue
+				if parsed.Host != seedDomain {
+					return
 				}
 			}
 
-			// Skip non-web schemes
-			if linkParsed.Scheme != "http" && linkParsed.Scheme != "https" {
-				continue
+			// Depth check
+			if task.Depth > cfg.MaxDepth {
+				return
 			}
 
-			// Skip common non-page extensions
-			if isNonPageURL(link) {
-				continue
+			// robots.txt check
+			if !robots.IsAllowed(parsed.Host, parsed.Path) {
+				log.Printf("[worker-%d] Blocked by robots.txt: %s", id, task.URL)
+				return
 			}
 
-			frontier.Push(CrawlTask{
-				URL:       link,
-				Depth:     task.Depth + 1,
-				ParentURL: task.URL,
-			})
-		}
+			// Fetch the page
+			fetchResult, err := fetcher.Fetch(ctx, task.URL, parsed.Host)
+			if err != nil {
+				log.Printf("[worker-%d] Fetch error %s: %v", id, task.URL, err)
+				return
+			}
+
+			// Only process HTML responses
+			if fetchResult.StatusCode < 200 || fetchResult.StatusCode >= 300 {
+				log.Printf("[worker-%d] Non-2xx status %d for %s", id, fetchResult.StatusCode, task.URL)
+				return
+			}
+			if !IsHTML(fetchResult.ContentType) {
+				return
+			}
+
+			// Parse the HTML
+			pageResult, err := Parse(task.URL, fetchResult.Body)
+			if err != nil {
+				log.Printf("[worker-%d] Parse error %s: %v", id, task.URL, err)
+				return
+			}
+
+			pageResult.FetchedAt = fetchResult.FetchedAt
+			pageResult.StatusCode = fetchResult.StatusCode
+
+			// Increment counter and check limit
+			newCount := pageCount.Add(1)
+			if newCount > int64(cfg.MaxPages) {
+				return
+			}
+
+			log.Printf("[worker-%d] Crawled (%d/%d): %s — %q",
+				id, newCount, cfg.MaxPages, task.URL, pageResult.Title)
+
+			// Send result
+			select {
+			case results <- *pageResult:
+			case <-ctx.Done():
+				return
+			}
+
+			// Enqueue discovered links
+			for _, link := range pageResult.Links {
+				if pageCount.Load() >= int64(cfg.MaxPages) {
+					break
+				}
+
+				// Domain filter for discovered links
+				linkParsed, err := url.Parse(link)
+				if err != nil {
+					continue
+				}
+
+				if cfg.SameDomain && !cfg.CrossDomain {
+					if linkParsed.Host != seedDomain {
+						continue
+					}
+				}
+
+				// Skip non-web schemes
+				if linkParsed.Scheme != "http" && linkParsed.Scheme != "https" {
+					continue
+				}
+
+				// Skip common non-page extensions
+				if isNonPageURL(link) {
+					continue
+				}
+
+				if frontier.Push(CrawlTask{
+					URL:       link,
+					Depth:     task.Depth + 1,
+					ParentURL: task.URL,
+				}) {
+					activeTasks.Add(1)
+				}
+			}
+		}()
 	}
 }
 
