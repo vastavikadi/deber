@@ -17,9 +17,10 @@ type RobotsChecker struct {
 }
 
 type robotsRules struct {
-	disallowed []string
-	crawlDelay time.Duration
-	fetchedAt  time.Time
+	disallowed  []string
+	sitemapURLs []string
+	crawlDelay  time.Duration
+	fetchedAt   time.Time
 }
 
 // NewRobotsChecker creates a checker with the given user-agent for matching.
@@ -160,8 +161,25 @@ func parseRobotsTxt(content, userAgent string) *robotsRules {
 					rules.crawlDelay = time.Duration(delay * float64(time.Second))
 				}
 			}
+
+		case "sitemap":
+			// Sitemap directives are global and are NOT scoped to User-agent.
+			rules.sitemapURLs = append(rules.sitemapURLs, value)
 		}
 	}
 
 	return rules
+}
+
+// GetSitemapURLs extracts all sitemap URLs from the robots.txt content for a domain.
+func (rc *RobotsChecker) GetSitemapURLs(domain string) []string {
+	rules := rc.getRules(domain)
+	if rules == nil {
+		return nil
+	}
+
+	urls := make([]string, len(rules.sitemapURLs))
+	copy(urls, rules.sitemapURLs)
+
+	return urls
 }

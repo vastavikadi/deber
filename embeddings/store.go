@@ -47,6 +47,15 @@ func NewVectorStore(host string, port int) (*VectorStore, error) {
 	return &VectorStore{client: client}, nil
 }
 
+// Ping checks if the Qdrant connection is healthy.
+func (vs *VectorStore) Ping(ctx context.Context) error {
+	_, err := vs.client.ListCollections(ctx)
+	if err != nil {
+		return fmt.Errorf("qdrant ping: %w", err)
+	}
+	return nil
+}
+
 // EnsureCollection creates the collection if it doesn't already exist.
 func (vs *VectorStore) EnsureCollection(ctx context.Context, name string, vectorSize uint64) error {
 	exists, err := vs.client.CollectionExists(ctx, name)

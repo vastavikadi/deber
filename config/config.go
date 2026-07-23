@@ -33,6 +33,13 @@ type Config struct {
 	CrawlTimeout     time.Duration
 	CrawlCrossDomain bool
 
+	// Ranking
+	RankAlphaSparse   float64 // weight for BM25/sparse score
+	RankBetaSemantic  float64 // weight for semantic/vector score
+	RankGammaPageRank float64 // weight for PageRank authority score
+	RankAdaptive      bool    // dynamically adjust weights based on query length
+	TitleBoostFactor  float64 // multiplier for title-field matches (default 3.0)
+
 	// API Server
 	APIPort string
 
@@ -66,6 +73,13 @@ func Load() *Config {
 		CrawlUserAgent:   envOrDefault("CRAWL_USER_AGENT", "DeberBot/1.0 (+https://github.com/vastavikadi/deber)"),
 		CrawlTimeout:     time.Duration(envOrDefaultInt("CRAWL_TIMEOUT_SEC", 30)) * time.Second,
 		CrawlCrossDomain: envOrDefaultBool("CRAWL_CROSS_DOMAIN", false),
+
+		// Ranking
+		RankAlphaSparse:   envOrDefaultFloat("RANK_ALPHA_SPARSE", 0.35),
+		RankBetaSemantic:  envOrDefaultFloat("RANK_BETA_SEMANTIC", 0.45),
+		RankGammaPageRank: envOrDefaultFloat("RANK_GAMMA_PAGERANK", 0.20),
+		RankAdaptive:      envOrDefaultBool("RANK_ADAPTIVE", true),
+		TitleBoostFactor:  envOrDefaultFloat("TITLE_BOOST_FACTOR", 3.0),
 
 		// API
 		APIPort: envOrDefault("API_PORT", "8080"),

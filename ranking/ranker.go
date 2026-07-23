@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/vastavikadi/deber/config"
 	"github.com/vastavikadi/deber/embeddings"
 	"github.com/vastavikadi/deber/index"
 	"github.com/vastavikadi/deber/storage"
@@ -18,52 +19,89 @@ type RankedResult struct {
 	Description   string  `json:"description"`
 	Snippet       string  `json:"snippet"`
 	Score         float64 `json:"score"`
-	TFIDFScore    float64 `json:"tfidf_score"`
+	SparseScore   float64 `json:"sparse_score"`
 	SemanticScore float64 `json:"semantic_score"`
+	PageRank      float64 `json:"pagerank"`
 	Language      string  `json:"language"`
 	LastCrawled   string  `json:"last_crawled"`
 }
 
-// Ranker combines TF-IDF and semantic scores for hybrid ranking.
+// Ranker combines BM25, semantic, and PageRank scores for hybrid ranking.
 type Ranker struct {
+	cfg   *config.Config
 	db    *storage.DB
 	idx   *index.InvertedIndex
 	store *embeddings.VectorStore
 }
 
 // NewRanker creates a new hybrid ranker.
-func NewRanker(db *storage.DB, idx *index.InvertedIndex, store *embeddings.VectorStore) *Ranker {
+func NewRanker(cfg *config.Config, db *storage.DB, idx *index.InvertedIndex, store *embeddings.VectorStore) *Ranker {
 	return &Ranker{
+		cfg:   cfg,
 		db:    db,
 		idx:   idx,
 		store: store,
 	}
 }
 
-// Rank merges TF-IDF hits and semantic hits into a sorted list of ranked results.
-// alpha controls the blend: score = alpha * tfidf + (1-alpha) * semantic
+// RankParams controls the ranking blend for a single query.
+type RankParams struct {
+	Alpha float64 // sparse (BM25) weight
+	Beta  float64 // semantic weight
+	Gamma float64 // PageRank weight
+}
+
+// Rank merges BM25 hits and semantic hits into a sorted list of ranked results.
 func (r *Ranker) Rank(
 	ctx context.Context,
 	queryTerms []string,
-	tfidfHits []index.SearchHit,
+	sparseHits []index.SearchHit,
 	semanticHits []embeddings.VectorResult,
-	alpha float64,
+	params RankParams,
 ) ([]RankedResult, error) {
-	// Aggregate TF-IDF scores per page
 	totalDocs, _ := r.idx.GetTotalDocuments(ctx)
-
-	tfidfByPage := make(map[int64]float64)
-	for _, hit := range tfidfHits {
-		df, _ := r.idx.GetDocFrequency(ctx, hit.Term)
-		score := index.ComputeTFIDF(hit.Frequency, df, totalDocs)
-		tfidfByPage[hit.PageID] += score
+	avgDocLen, _ := r.idx.GetAvgDocLength(ctx)
+	if avgDocLen == 0 {
+		avgDocLen = 1 // prevent division by zero
 	}
 
-	// Normalize TF-IDF scores to [0, 1]
-	maxTFIDF := 0.0
-	for _, score := range tfidfByPage {
-		if score > maxTFIDF {
-			maxTFIDF = score
+	titleBoost := r.cfg.TitleBoostFactor
+	if titleBoost <= 0 {
+		titleBoost = 3.0
+	}
+
+	// Aggregate BM25 scores per page with field weighting
+	sparseByPage := make(map[int64]float64)
+	for _, hit := range sparseHits {
+		df, _ := r.idx.GetDocFrequency(ctx, hit.Term)
+		bm25 := index.ComputeBM25(hit.Frequency, df, totalDocs, hit.DocLen, avgDocLen, 1.2, 0.75)
+
+		// Title hits get boosted
+		if hit.Field == "title" {
+			bm25 *= titleBoost
+		}
+
+		sparseByPage[hit.PageID] += bm25
+	}
+
+	// Add proximity bonus for multi-term queries
+	if len(queryTerms) >= 2 {
+		pageHits := make(map[int64][]index.SearchHit)
+		for _, hit := range sparseHits {
+			pageHits[hit.PageID] = append(pageHits[hit.PageID], hit)
+		}
+		for pageID, hits := range pageHits {
+			proxScore := index.ProximityScore(hits, queryTerms, pageID)
+			// Proximity bonus: up to 30% of the BM25 score
+			sparseByPage[pageID] *= (1.0 + 0.3*proxScore)
+		}
+	}
+
+	// Normalize sparse scores to [0, 1]
+	maxSparse := 0.0
+	for _, score := range sparseByPage {
+		if score > maxSparse {
+			maxSparse = score
 		}
 	}
 
@@ -77,7 +115,7 @@ func (r *Ranker) Rank(
 
 	// Merge all page IDs
 	allPageIDs := make(map[int64]struct{})
-	for id := range tfidfByPage {
+	for id := range sparseByPage {
 		allPageIDs[id] = struct{}{}
 	}
 	for id := range semanticByPage {
@@ -87,13 +125,16 @@ func (r *Ranker) Rank(
 	// Compute combined scores and fetch metadata
 	results := make([]RankedResult, 0, len(allPageIDs))
 	for pageID := range allPageIDs {
-		tfidfScore := 0.0
-		if maxTFIDF > 0 {
-			tfidfScore = tfidfByPage[pageID] / maxTFIDF
+		sparseScore := 0.0
+		if maxSparse > 0 {
+			sparseScore = sparseByPage[pageID] / maxSparse
 		}
 		semanticScore := semanticByPage[pageID]
 
-		combinedScore := alpha*tfidfScore + (1-alpha)*semanticScore
+		// Fetch PageRank
+		pageRank, _ := r.db.GetPageRank(ctx, pageID)
+
+		combinedScore := params.Alpha*sparseScore + params.Beta*semanticScore + params.Gamma*pageRank
 
 		page, err := r.db.GetPageByID(ctx, pageID)
 		if err != nil {
@@ -109,8 +150,9 @@ func (r *Ranker) Rank(
 			Description:   page.Description,
 			Snippet:       snippet,
 			Score:         combinedScore,
-			TFIDFScore:    tfidfScore,
+			SparseScore:   sparseScore,
 			SemanticScore: semanticScore,
+			PageRank:      pageRank,
 			Language:      page.Language,
 			LastCrawled:   page.LastCrawlAt.Format("2006-01-02T15:04:05Z"),
 		})
@@ -122,6 +164,36 @@ func (r *Ranker) Rank(
 	})
 
 	return results, nil
+}
+
+// DefaultParams returns the ranking parameters from config.
+func (r *Ranker) DefaultParams() RankParams {
+	return RankParams{
+		Alpha: r.cfg.RankAlphaSparse,
+		Beta:  r.cfg.RankBetaSemantic,
+		Gamma: r.cfg.RankGammaPageRank,
+	}
+}
+
+// AdaptiveParams adjusts weights based on query characteristics.
+// Short keyword queries (≤2 terms) favor BM25; long natural language queries favor semantic.
+func (r *Ranker) AdaptiveParams(queryTerms []string) RankParams {
+	if !r.cfg.RankAdaptive {
+		return r.DefaultParams()
+	}
+
+	n := len(queryTerms)
+	switch {
+	case n <= 2:
+		// Short query: favor exact BM25 matches
+		return RankParams{Alpha: 0.50, Beta: 0.30, Gamma: 0.20}
+	case n <= 5:
+		// Medium query: balanced
+		return r.DefaultParams()
+	default:
+		// Long query: favor semantic understanding
+		return RankParams{Alpha: 0.20, Beta: 0.60, Gamma: 0.20}
+	}
 }
 
 // generateSnippet extracts a text excerpt around the first occurrence of a query term.

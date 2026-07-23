@@ -24,8 +24,9 @@ type SearchResult struct {
 	Description   string  `json:"description"`
 	Snippet       string  `json:"snippet"`
 	Score         float64 `json:"score"`
-	TFIDFScore    float64 `json:"tfidf_score"`
+	SparseScore   float64 `json:"sparse_score"`
 	SemanticScore float64 `json:"semantic_score"`
+	PageRank      float64 `json:"pagerank"`
 	Language      string  `json:"language"`
 	LastCrawled   string  `json:"last_crawled"`
 }

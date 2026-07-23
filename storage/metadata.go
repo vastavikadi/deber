@@ -19,6 +19,7 @@ type Page struct {
 	ContentHash  string
 	Links        []string
 	StatusCode   int
+	PageRankVal  float64
 	LastCrawlAt  time.Time
 	CreatedAt    time.Time
 	UpdatedAt    time.Time
@@ -70,17 +71,23 @@ func (db *DB) UpsertPage(ctx context.Context, p PageInput) (int64, error) {
 	return id, nil
 }
 
-// GetPageByURL retrieves a page by its URL.
-func (db *DB) GetPageByURL(ctx context.Context, url string) (*Page, error) {
-	query := `SELECT id, url, canonical_url, title, description, language, raw_text, word_count, content_hash, links, status_code, last_crawl_at, created_at, updated_at
-		FROM pages WHERE url = $1`
+// scanPage is a helper that scans a page row into a Page struct.
+const pageColumns = `id, url, canonical_url, title, description, language, raw_text, word_count, content_hash, links, status_code, pagerank, last_crawl_at, created_at, updated_at`
 
+func scanPage(scanner interface{ Scan(dest ...any) error }) (*Page, error) {
 	p := &Page{}
-	err := db.Pool.QueryRow(ctx, query, url).Scan(
+	err := scanner.Scan(
 		&p.ID, &p.URL, &p.CanonicalURL, &p.Title, &p.Description, &p.Language,
 		&p.RawText, &p.WordCount, &p.ContentHash, &p.Links, &p.StatusCode,
-		&p.LastCrawlAt, &p.CreatedAt, &p.UpdatedAt,
+		&p.PageRankVal, &p.LastCrawlAt, &p.CreatedAt, &p.UpdatedAt,
 	)
+	return p, err
+}
+
+// GetPageByURL retrieves a page by its URL.
+func (db *DB) GetPageByURL(ctx context.Context, url string) (*Page, error) {
+	query := `SELECT ` + pageColumns + ` FROM pages WHERE url = $1`
+	p, err := scanPage(db.Pool.QueryRow(ctx, query, url))
 	if err != nil {
 		return nil, fmt.Errorf("get page by url %s: %w", url, err)
 	}
@@ -89,15 +96,8 @@ func (db *DB) GetPageByURL(ctx context.Context, url string) (*Page, error) {
 
 // GetPageByID retrieves a page by its ID.
 func (db *DB) GetPageByID(ctx context.Context, id int64) (*Page, error) {
-	query := `SELECT id, url, canonical_url, title, description, language, raw_text, word_count, content_hash, links, status_code, last_crawl_at, created_at, updated_at
-		FROM pages WHERE id = $1`
-
-	p := &Page{}
-	err := db.Pool.QueryRow(ctx, query, id).Scan(
-		&p.ID, &p.URL, &p.CanonicalURL, &p.Title, &p.Description, &p.Language,
-		&p.RawText, &p.WordCount, &p.ContentHash, &p.Links, &p.StatusCode,
-		&p.LastCrawlAt, &p.CreatedAt, &p.UpdatedAt,
-	)
+	query := `SELECT ` + pageColumns + ` FROM pages WHERE id = $1`
+	p, err := scanPage(db.Pool.QueryRow(ctx, query, id))
 	if err != nil {
 		return nil, fmt.Errorf("get page by id %d: %w", id, err)
 	}
@@ -106,8 +106,7 @@ func (db *DB) GetPageByID(ctx context.Context, id int64) (*Page, error) {
 
 // ListPages retrieves a paginated list of pages ordered by last crawl time.
 func (db *DB) ListPages(ctx context.Context, limit, offset int) ([]Page, error) {
-	query := `SELECT id, url, canonical_url, title, description, language, raw_text, word_count, content_hash, links, status_code, last_crawl_at, created_at, updated_at
-		FROM pages ORDER BY last_crawl_at DESC LIMIT $1 OFFSET $2`
+	query := `SELECT ` + pageColumns + ` FROM pages ORDER BY last_crawl_at DESC LIMIT $1 OFFSET $2`
 
 	rows, err := db.Pool.Query(ctx, query, limit, offset)
 	if err != nil {
@@ -117,15 +116,11 @@ func (db *DB) ListPages(ctx context.Context, limit, offset int) ([]Page, error) 
 
 	var pages []Page
 	for rows.Next() {
-		var p Page
-		if err := rows.Scan(
-			&p.ID, &p.URL, &p.CanonicalURL, &p.Title, &p.Description, &p.Language,
-			&p.RawText, &p.WordCount, &p.ContentHash, &p.Links, &p.StatusCode,
-			&p.LastCrawlAt, &p.CreatedAt, &p.UpdatedAt,
-		); err != nil {
+		p, err := scanPage(rows)
+		if err != nil {
 			return nil, fmt.Errorf("scan page: %w", err)
 		}
-		pages = append(pages, p)
+		pages = append(pages, *p)
 	}
 	return pages, rows.Err()
 }
@@ -142,8 +137,7 @@ func (db *DB) GetTotalPages(ctx context.Context) (int, error) {
 
 // GetStalePages returns pages that haven't been crawled since the given time.
 func (db *DB) GetStalePages(ctx context.Context, since time.Time, limit int) ([]Page, error) {
-	query := `SELECT id, url, canonical_url, title, description, language, raw_text, word_count, content_hash, links, status_code, last_crawl_at, created_at, updated_at
-		FROM pages WHERE last_crawl_at < $1 ORDER BY last_crawl_at ASC LIMIT $2`
+	query := `SELECT ` + pageColumns + ` FROM pages WHERE last_crawl_at < $1 ORDER BY last_crawl_at ASC LIMIT $2`
 
 	rows, err := db.Pool.Query(ctx, query, since, limit)
 	if err != nil {
@@ -153,15 +147,11 @@ func (db *DB) GetStalePages(ctx context.Context, since time.Time, limit int) ([]
 
 	var pages []Page
 	for rows.Next() {
-		var p Page
-		if err := rows.Scan(
-			&p.ID, &p.URL, &p.CanonicalURL, &p.Title, &p.Description, &p.Language,
-			&p.RawText, &p.WordCount, &p.ContentHash, &p.Links, &p.StatusCode,
-			&p.LastCrawlAt, &p.CreatedAt, &p.UpdatedAt,
-		); err != nil {
+		p, err := scanPage(rows)
+		if err != nil {
 			return nil, fmt.Errorf("scan stale page: %w", err)
 		}
-		pages = append(pages, p)
+		pages = append(pages, *p)
 	}
 	return pages, rows.Err()
 }

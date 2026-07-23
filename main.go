@@ -68,19 +68,30 @@ Usage:
   deber search <query>    Search the index from the command line
   deber serve             Start the HTTP API server with scheduler
 
+Query Syntax:
+  golang concurrency      Regular keyword search
+  "exact phrase"          Phrase search (quotes required)
+  -excluded               Exclude term from results
+  +required               Term must appear in results
+  NOT goroutine           Exclude term (boolean NOT)
+
 Environment Variables:
-  DATABASE_URL        PostgreSQL connection string
-  HF_TOKEN            HuggingFace API token (required)
-  QDRANT_HOST         Qdrant host (default: localhost)
-  QDRANT_PORT         Qdrant gRPC port (default: 6334)
-  CRAWL_MAX_WORKERS   Number of parallel crawler workers (default: 10)
-  CRAWL_MAX_PAGES     Maximum pages per crawl (default: 1000)
-  CRAWL_MAX_DEPTH     Maximum crawl depth (default: 5)
-  CRAWL_CROSS_DOMAIN  Allow cross-domain crawling (default: false)
-  CRAWL_SAME_DOMAIN   Stay on seed domain (default: true)
-  CRAWL_RATE_PER_SEC  Requests per second per domain (default: 2)
-  RECRAWL_INTERVAL    Re-crawl schedule, cron or @every (default: @every 24h)
-  API_PORT            HTTP server port (default: 8080)
+  DATABASE_URL            PostgreSQL connection string
+  HF_TOKEN                HuggingFace API token (required)
+  QDRANT_HOST             Qdrant host (default: localhost)
+  QDRANT_PORT             Qdrant gRPC port (default: 6334)
+  CRAWL_MAX_WORKERS       Number of parallel crawler workers (default: 10)
+  CRAWL_MAX_PAGES         Maximum pages per crawl (default: 1000)
+  CRAWL_MAX_DEPTH         Maximum crawl depth (default: 5)
+  CRAWL_CROSS_DOMAIN      Allow cross-domain crawling (default: false)
+  CRAWL_RATE_PER_SEC      Requests per second per domain (default: 2)
+  RANK_ALPHA_SPARSE       BM25 weight in hybrid blend (default: 0.35)
+  RANK_BETA_SEMANTIC      Semantic weight in hybrid blend (default: 0.45)
+  RANK_GAMMA_PAGERANK     PageRank weight in hybrid blend (default: 0.20)
+  RANK_ADAPTIVE           Auto-adjust weights by query length (default: true)
+  TITLE_BOOST_FACTOR      Title-field BM25 multiplier (default: 3.0)
+  RECRAWL_INTERVAL        Re-crawl schedule, cron or @every (default: @every 24h)
+  API_PORT                HTTP server port (default: 8080)
 	`)
 }
 
@@ -167,22 +178,45 @@ func runSearch(cfg *config.Config, query string) {
 	defer db.Close()
 
 	ctx := context.Background()
-	ranker := ranking.NewRanker(db, idx, vstore)
+	ranker := ranking.NewRanker(cfg, db, idx, vstore)
 
-	// Process query through NLP pipeline
-	queryTerms := nlp.Process(query)
-	if len(queryTerms) == 0 {
+	// Parse the query
+	parsed := nlp.ParseQuery(query)
+	allTerms := parsed.AllTerms()
+
+	if len(allTerms) == 0 && !parsed.HasPhrases() {
 		fmt.Println("No valid search terms after processing.")
 		return
 	}
 
-	fmt.Printf("Searching for: %s\n", strings.Join(queryTerms, " "))
+	fmt.Printf("Searching for: %s\n", strings.Join(allTerms, " "))
+	if parsed.HasPhrases() {
+		for _, phrase := range parsed.Phrases {
+			fmt.Printf("  Phrase: \"%s\"\n", strings.Join(phrase, " "))
+		}
+	}
+	if len(parsed.MustNot) > 0 {
+		fmt.Printf("  Excluding: %s\n", strings.Join(parsed.MustNot, ", "))
+	}
 	fmt.Println("---")
 
-	// TF-IDF search
-	tfidfHits, err := idx.Search(ctx, queryTerms)
-	if err != nil {
-		log.Printf("[search] TF-IDF error: %v", err)
+	// BM25 search (with phrase support)
+	var sparseHits []index.SearchHit
+	if parsed.HasPhrases() {
+		for _, phrase := range parsed.Phrases {
+			phraseHits, err := idx.PhraseSearch(ctx, phrase)
+			if err != nil {
+				log.Printf("[search] Phrase search error: %v", err)
+			}
+			sparseHits = append(sparseHits, phraseHits...)
+		}
+	}
+	if len(parsed.Terms) > 0 {
+		termHits, err := idx.Search(ctx, parsed.Terms)
+		if err != nil {
+			log.Printf("[search] BM25 error: %v", err)
+		}
+		sparseHits = append(sparseHits, termHits...)
 	}
 
 	// Semantic search
@@ -197,10 +231,30 @@ func runSearch(cfg *config.Config, query string) {
 		}
 	}
 
-	// Rank results
-	ranked, err := ranker.Rank(ctx, queryTerms, tfidfHits, semanticHits, 0.4)
+	// Rank results with adaptive parameters
+	params := ranker.AdaptiveParams(allTerms)
+	ranked, err := ranker.Rank(ctx, allTerms, sparseHits, semanticHits, params)
 	if err != nil {
 		log.Fatalf("[search] Ranking error: %v", err)
+	}
+
+	// Apply MustNot exclusions
+	if len(parsed.MustNot) > 0 {
+		filtered := ranked[:0]
+		for _, r := range ranked {
+			skip := false
+			for _, term := range parsed.MustNot {
+				if strings.Contains(strings.ToLower(r.Title), term) ||
+					strings.Contains(strings.ToLower(r.Snippet), term) {
+					skip = true
+					break
+				}
+			}
+			if !skip {
+				filtered = append(filtered, r)
+			}
+		}
+		ranked = filtered
 	}
 
 	if len(ranked) == 0 {
@@ -215,8 +269,9 @@ func runSearch(cfg *config.Config, query string) {
 			break
 		}
 		fmt.Printf("%d. %s\n", i+1, r.Title)
-		fmt.Printf("   URL:   %s\n", r.URL)
-		fmt.Printf("   Score: %.4f (TF-IDF: %.4f, Semantic: %.4f)\n", r.Score, r.TFIDFScore, r.SemanticScore)
+		fmt.Printf("   URL:      %s\n", r.URL)
+		fmt.Printf("   Score:    %.4f (BM25: %.4f, Semantic: %.4f, PageRank: %.6f)\n",
+			r.Score, r.SparseScore, r.SemanticScore, r.PageRank)
 		if r.Snippet != "" {
 			fmt.Printf("   %s\n", r.Snippet)
 		}
@@ -232,7 +287,7 @@ func runServer(cfg *config.Config) {
 	db, idx, embedder, vstore := initDeps(cfg)
 	defer db.Close()
 
-	ranker := ranking.NewRanker(db, idx, vstore)
+	ranker := ranking.NewRanker(cfg, db, idx, vstore)
 
 	// Start the scheduler
 	sched := scheduler.NewScheduler(cfg, db, idx, embedder, vstore)

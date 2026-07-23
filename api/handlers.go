@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -48,7 +49,7 @@ func NewHandlers(
 	}
 }
 
-// HandleSearch handles GET /api/search?q=...&page=1&limit=10
+// HandleSearch handles GET /api/search?q=...&page=1&limit=10&alpha=0.35
 func (h *Handlers) HandleSearch(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 
@@ -72,9 +73,11 @@ func (h *Handlers) HandleSearch(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 
-	// NLP pipeline on the query
-	queryTerms := nlp.Process(query)
-	if len(queryTerms) == 0 {
+	// Parse the query with the query language parser
+	parsed := nlp.ParseQuery(query)
+	allTerms := parsed.AllTerms()
+
+	if len(allTerms) == 0 && !parsed.HasPhrases() {
 		writeJSON(w, http.StatusOK, SearchResponse{
 			Query:     query,
 			TotalHits: 0,
@@ -86,17 +89,38 @@ func (h *Handlers) HandleSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Run TF-IDF search and semantic search in parallel
-	var tfidfHits []index.SearchHit
+	// Run BM25 search and semantic search in parallel
+	var sparseHits []index.SearchHit
 	var semanticHits []embeddings.VectorResult
-	var tfidfErr, semanticErr error
+	var sparseErr, semanticErr error
 
 	var wg sync.WaitGroup
 	wg.Add(2)
 
 	go func() {
 		defer wg.Done()
-		tfidfHits, tfidfErr = h.idx.Search(ctx, queryTerms)
+		if parsed.HasPhrases() {
+			// Use phrase search for the first phrase, term search for the rest
+			for _, phrase := range parsed.Phrases {
+				phraseHits, err := h.idx.PhraseSearch(ctx, phrase)
+				if err != nil {
+					sparseErr = err
+					return
+				}
+				sparseHits = append(sparseHits, phraseHits...)
+			}
+			// Also search for regular terms
+			if len(parsed.Terms) > 0 {
+				termHits, err := h.idx.Search(ctx, parsed.Terms)
+				if err != nil {
+					sparseErr = err
+					return
+				}
+				sparseHits = append(sparseHits, termHits...)
+			}
+		} else {
+			sparseHits, sparseErr = h.idx.Search(ctx, allTerms)
+		}
 	}()
 
 	go func() {
@@ -111,21 +135,56 @@ func (h *Handlers) HandleSearch(w http.ResponseWriter, r *http.Request) {
 
 	wg.Wait()
 
-	if tfidfErr != nil {
-		log.Printf("[search] TF-IDF error: %v", tfidfErr)
+	if sparseErr != nil {
+		log.Printf("[search] BM25 error: %v", sparseErr)
 	}
 	if semanticErr != nil {
 		log.Printf("[search] Semantic error: %v", semanticErr)
 	}
 
-	// Hybrid ranking (alpha=0.4 favors semantic slightly)
-	ranked, err := h.ranker.Rank(ctx, queryTerms, tfidfHits, semanticHits, 0.4)
+	// Determine ranking parameters
+	params := h.ranker.AdaptiveParams(allTerms)
+
+	// Per-request alpha override
+	if alphaStr := r.URL.Query().Get("alpha"); alphaStr != "" {
+		if a, err := strconv.ParseFloat(alphaStr, 64); err == nil {
+			params.Alpha = a
+			params.Beta = 1.0 - a - params.Gamma
+			if params.Beta < 0 {
+				params.Beta = 0
+			}
+		}
+	}
+
+	ranked, err := h.ranker.Rank(ctx, allTerms, sparseHits, semanticHits, params)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{
 			Error: fmt.Sprintf("ranking error: %v", err),
 			Code:  500,
 		})
 		return
+	}
+
+	// Apply MustNot exclusions
+	if len(parsed.MustNot) > 0 {
+		excluded := make(map[string]struct{})
+		for _, term := range parsed.MustNot {
+			excluded[term] = struct{}{}
+		}
+		filtered := ranked[:0]
+		for _, r := range ranked {
+			skip := false
+			for term := range excluded {
+				if containsTermInText(r.Title, term) || containsTermInText(r.Snippet, term) {
+					skip = true
+					break
+				}
+			}
+			if !skip {
+				filtered = append(filtered, r)
+			}
+		}
+		ranked = filtered
 	}
 
 	// Pagination
@@ -149,8 +208,9 @@ func (h *Handlers) HandleSearch(w http.ResponseWriter, r *http.Request) {
 			Description:   r.Description,
 			Snippet:       r.Snippet,
 			Score:         r.Score,
-			TFIDFScore:    r.TFIDFScore,
+			SparseScore:   r.SparseScore,
 			SemanticScore: r.SemanticScore,
+			PageRank:      r.PageRank,
 			Language:      r.Language,
 			LastCrawled:   r.LastCrawled,
 		}
@@ -164,6 +224,12 @@ func (h *Handlers) HandleSearch(w http.ResponseWriter, r *http.Request) {
 		TimeTaken: time.Since(start).String(),
 		Results:   results,
 	})
+}
+
+// containsTermInText checks if a stemmed term appears in text (case-insensitive).
+func containsTermInText(text, term string) bool {
+	return len(term) > 0 && len(text) > 0 &&
+		strings.Contains(strings.ToLower(text), term)
 }
 
 // HandleCrawl handles POST /api/crawl
@@ -224,11 +290,18 @@ func (h *Handlers) HandleHealth(w http.ResponseWriter, r *http.Request) {
 		Qdrant:   "ok",
 	}
 
-	// Check DB
 	ctx := r.Context()
+
+	// Check DB
 	if err := h.db.Pool.Ping(ctx); err != nil {
 		resp.Status = "degraded"
 		resp.Database = fmt.Sprintf("error: %v", err)
+	}
+
+	// Check Qdrant
+	if err := h.vstore.Ping(ctx); err != nil {
+		resp.Status = "degraded"
+		resp.Qdrant = fmt.Sprintf("error: %v", err)
 	}
 
 	writeJSON(w, http.StatusOK, resp)
@@ -257,7 +330,7 @@ func (h *Handlers) HandleStats(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// ProcessCrawl runs the full crawl → parse → index → embed pipeline.
+// ProcessCrawl runs the full crawl → parse → index → embed → PageRank pipeline.
 // This is also used by the scheduler for re-crawling.
 func ProcessCrawl(
 	ctx context.Context,
@@ -304,9 +377,15 @@ func ProcessCrawl(
 			continue
 		}
 
-		// Build inverted index
-		tokens := nlp.Process(page.RawText)
-		if err := idx.BuildIndex(ctx, pageID, tokens); err != nil {
+		// Store link graph for PageRank
+		if err := db.InsertLinks(ctx, pageID, page.Links); err != nil {
+			log.Printf("[pipeline] Link insert error for %s: %v", page.URL, err)
+		}
+
+		// Build field-weighted inverted index
+		bodyTokens := nlp.Process(page.RawText)
+		titleTokens := nlp.Process(page.Title)
+		if err := idx.BuildIndex(ctx, pageID, bodyTokens, titleTokens); err != nil {
 			log.Printf("[pipeline] Index error for %s: %v", page.URL, err)
 		}
 
@@ -341,6 +420,14 @@ func ProcessCrawl(
 
 		processed++
 		log.Printf("[pipeline] Indexed page %d: %s", pageID, page.URL)
+	}
+
+	// Compute PageRank after crawl completes
+	if processed > 0 {
+		log.Println("[pipeline] Computing PageRank...")
+		if err := db.ComputePageRank(ctx, 20, 0.85); err != nil {
+			log.Printf("[pipeline] PageRank error: %v", err)
+		}
 	}
 
 	log.Printf("[pipeline] Pipeline complete — %d pages processed", processed)

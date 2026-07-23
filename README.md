@@ -1,8 +1,8 @@
 # Deber Search Engine
 
-- Deber is a search engine written in go and works in its own designated terminal. It is designed to be fast, efficient, and scalable, allowing users to search through large datasets with ease. Deber utilizes a distributed architecture to handle multiple queries simultaneously, making it suitable for high-traffic environments.
+- Deber is a search engine written in go and works in its own designated terminal. It is designed to be fast, efficient, and scalable, allowing users to search through large datasets with ease.
 
-A **complete, production-ready search engine** in Go. The system crawls websites in parallel, parses HTML, runs an NLP pipeline, builds an inverted index in PostgreSQL, generates embeddings via HuggingFace, stores them in Qdrant for semantic search, and exposes a REST API with hybrid ranking.
+The system crawls websites in parallel, parses HTML, runs an NLP pipeline, builds an inverted index in PostgreSQL, generates embeddings via HuggingFace, stores them in Qdrant for semantic search, and exposes a REST API with hybrid ranking.
 
 ---
 
