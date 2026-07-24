@@ -6,7 +6,9 @@ import (
 	"golang.org/x/net/html"
 )
 
-// ignored tags whose subtrees are skipped entirely during DOM walking.
+// ignored tags whose subtrees are skipped entirely during DOM text walking.
+// NOTE: "nav" and "footer" are intentionally excluded — their links are
+// valuable for crawling even though we skip their text for indexing.
 var ignored = map[string]struct{}{
 	"script":   {},
 	"style":    {},
@@ -26,6 +28,35 @@ var ignored = map[string]struct{}{
 	"input":    {},
 	"select":   {},
 	"textarea": {},
+}
+
+// extractAllLinks walks the entire DOM tree (without skipping ANY elements)
+// and collects all href attributes from <a> tags. This is decoupled from
+// text extraction so that the text walker's skip/return-early logic
+// never prevents link discovery.
+func extractAllLinks(n *html.Node) []string {
+	var links []string
+	var walk func(*html.Node)
+	walk = func(node *html.Node) {
+		if node.Type == html.ElementNode && node.Data == "a" {
+			for _, attr := range node.Attr {
+				if attr.Key == "href" {
+					href := strings.TrimSpace(attr.Val)
+					if href != "" && !strings.HasPrefix(href, "#") &&
+						!strings.HasPrefix(href, "javascript:") &&
+						!strings.HasPrefix(href, "mailto:") &&
+						!strings.HasPrefix(href, "tel:") {
+						links = append(links, href)
+					}
+				}
+			}
+		}
+		for c := node.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(n)
+	return links
 }
 
 // blockTags are tags that produce distinct text blocks.
@@ -57,7 +88,8 @@ var headingLevel = map[string]int{
 	"h6": 6,
 }
 
-// Walker traverses the DOM tree, extracting text chunks and links.
+// Walker traverses the DOM tree, extracting text chunks for indexing.
+// Link extraction is handled separately by extractAllLinks().
 type Walker struct {
 	URL         string
 	Title       string
@@ -66,7 +98,6 @@ type Walker struct {
 
 	headings []string
 	chunker  Chunker
-	links    []string // discovered outbound links
 	textBuf  strings.Builder
 }
 
@@ -80,18 +111,6 @@ func (w *Walker) Walk(n *html.Node) {
 		// Skip ignored tags entirely
 		if _, ok := ignored[n.Data]; ok {
 			return
-		}
-
-		// Extract links from <a> tags
-		if n.Data == "a" {
-			for _, attr := range n.Attr {
-				if attr.Key == "href" {
-					href := strings.TrimSpace(attr.Val)
-					if href != "" && !strings.HasPrefix(href, "#") && !strings.HasPrefix(href, "javascript:") && !strings.HasPrefix(href, "mailto:") {
-						w.links = append(w.links, href)
-					}
-				}
-			}
 		}
 
 		// Handle headings — flush the current chunk and start a new context
@@ -151,10 +170,7 @@ func (w *Walker) GetChunks() []Chunk {
 	return w.chunker.chunks
 }
 
-// GetLinks returns all discovered outbound links.
-func (w *Walker) GetLinks() []string {
-	return w.links
-}
+
 
 // GetRawText returns the concatenated readable text from the page.
 func (w *Walker) GetRawText() string {

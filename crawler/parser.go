@@ -64,8 +64,14 @@ func Parse(pageURL string, body []byte) (*PageResult, error) {
 	result.Chunks = w.GetChunks()
 	result.WordCount = len(strings.Fields(result.RawText))
 
-	// Resolve discovered links to absolute URLs
-	result.Links = resolveLinks(pageURL, w.GetLinks())
+	// Extract links from the ENTIRE DOM tree (decoupled from text extraction).
+	// This walks all elements including <nav>, <footer>, block tags, etc.
+	// that the text walker skips or returns early from.
+	var rawLinks []string
+	if bodyNode.Length() > 0 {
+		rawLinks = extractAllLinks(bodyNode.Get(0))
+	}
+	result.Links = resolveLinks(pageURL, rawLinks)
 
 	// Compute content hash for deduplication
 	hash := sha256.Sum256([]byte(result.RawText))

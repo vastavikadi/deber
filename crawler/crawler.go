@@ -10,7 +10,7 @@ import (
 	"sync/atomic"
 )
 
-// Crawl starts a distributed crawl from the seed URL using a worker pool.
+// Crawl starts a crawl from the seed URL using a worker pool.
 // It returns a channel of PageResults that are emitted as pages are crawled.
 func Crawl(ctx context.Context, cfg CrawlConfig) (<-chan PageResult, error) {
 	seedURL, err := url.Parse(cfg.SeedURL)

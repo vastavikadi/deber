@@ -61,7 +61,7 @@ func main() {
 
 func printUsage() {
 	fmt.Println(`
-Deber — Distributed Search Engine
+Deber — Search Engine
 
 Usage:
   deber crawl <url>       Crawl a website and index its pages
